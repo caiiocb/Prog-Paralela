@@ -1,7 +1,7 @@
 # Projeto Final Integrador — Paralelize! (Nível Bronze)
 
 **Tema:** Gestão de Estoques (Auditoria de Movimentações, Valorização e Risco de Ruptura)  
-**Equipe:** Equipe XX (substituir pelo número da equipe e nomes dos integrantes)  
+**Equipe:** Caio Barbosa, Yuri Ferreira e Pedro Thiago 
 **Linguagem:** C++17 com OpenMP  
 
 ---
