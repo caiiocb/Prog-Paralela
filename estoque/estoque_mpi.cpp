@@ -3,7 +3,8 @@
 #include <random>
 #include <iomanip>
 #include <string>
-#include <omp.h>
+#include <algorithm>
+#include <mpi.h>
 
 struct Movimentacao {
     int tipo;          // 0 = Entrada, 1 = Saida, 2 = Perda
@@ -25,7 +26,7 @@ struct Resultado {
     int produtos_criticos = 0;
 };
 
-// Caso pequeno com resposta conhecida (5 produtos -> divisao nao uniforme para 2, 4, 8 threads)
+// Caso pequeno com resposta conhecida (5 produtos -> divisao nao uniforme para 2, 4, 8 processos)
 // SOMA ESPERADA: valor=277.5000, perdas=60.0000, rupturas=4, criticos=3
 std::vector<Produto> criar_caso_validacao() {
     return {
@@ -63,15 +64,13 @@ std::vector<Produto> gerar_dados(int N, unsigned int semente) {
     return produtos;
 }
 
-Resultado processar_openmp(const std::vector<Produto>& produtos) {
-    double valor_total = 0.0;
-    double perdas_totais = 0.0;
-    long long rupturas = 0;
-    int criticos = 0;
+Resultado processar_fatia_mpi(const std::vector<Produto>& produtos, int ini, int fim) {
+    double valor_local = 0.0;
+    double perdas_locais = 0.0;
+    long long rupturas_locais = 0;
+    int criticos_locais = 0;
 
-    #pragma omp parallel for schedule(static) \
-        reduction(+:valor_total, perdas_totais, rupturas, criticos)
-    for (size_t i = 0; i < produtos.size(); ++i) {
+    for (int i = ini; i < fim; ++i) {
         int saldo = produtos[i].saldo_inicial;
         double custo = produtos[i].custo_inicial;
         int min_est = produtos[i].estoque_minimo;
@@ -88,41 +87,78 @@ Resultado processar_openmp(const std::vector<Produto>& produtos) {
             } else { // Perda
                 int perdida = (saldo >= mov.quantidade) ? mov.quantidade : saldo;
                 saldo -= perdida;
-                perdas_totais += perdida * custo;
+                perdas_locais += perdida * custo;
             }
             if (saldo < min_est) {
-                rupturas++;
+                rupturas_locais++;
             }
         }
-        valor_total += saldo * custo;
+        valor_local += saldo * custo;
         if (saldo < min_est) {
-            criticos++;
+            criticos_locais++;
         }
     }
 
-    return {valor_total, perdas_totais, rupturas, criticos};
+    return {valor_local, perdas_locais, rupturas_locais, criticos_locais};
 }
 
 int main(int argc, char* argv[]) {
+    MPI_Init(&argc, &argv);
+
+    int rank = 0, size = 1;
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+    MPI_Comm_size(MPI_COMM_WORLD, &size);
+
     std::vector<Produto> produtos;
     if (argc >= 2 && std::string(argv[1]) == "--teste") {
         produtos = criar_caso_validacao();
     } else {
         int N = (argc >= 2) ? std::stoi(argv[1]) : 10000;
         unsigned int semente = (argc >= 3) ? std::stoul(argv[2]) : 42;
+        if (N <= 0) {
+            if (rank == 0) std::cerr << "Dimensao invalida.\n";
+            MPI_Finalize();
+            return 1;
+        }
         produtos = gerar_dados(N, semente);
     }
 
-    double inicio = omp_get_wtime();
-    Resultado res = processar_openmp(produtos);
-    double fim = omp_get_wtime();
+    // Divisao nao uniforme por blocos contiguos [ini, fim)
+    int N = static_cast<int>(produtos.size());
+    int base = N / size;
+    int resto = N % size;
+    int qtd_local = base + (rank < resto ? 1 : 0);
+    int ini = rank * base + std::min(rank, resto);
+    int fim = ini + qtd_local;
 
-    std::cout << std::fixed << std::setprecision(4);
-    std::cout << "Versao:              OpenMP (" << omp_get_max_threads() << " threads)\n";
-    std::cout << "Valor Total Estoque: " << res.valor_total_estoque << "\n";
-    std::cout << "Total Perdas:        " << res.total_perdas << "\n";
-    std::cout << "Eventos Ruptura:     " << res.eventos_ruptura << "\n";
-    std::cout << "Produtos Criticos:   " << res.produtos_criticos << "\n";
-    std::cout << "Tempo (s):           " << (fim - inicio) << "\n";
+    // Alinhamento e cronometragem conforme Secao 8.2
+    MPI_Barrier(MPI_COMM_WORLD);
+    double t_ini = MPI_Wtime();
+
+    Resultado local = processar_fatia_mpi(produtos, ini, fim);
+    Resultado global;
+
+    MPI_Reduce(&local.valor_total_estoque, &global.valor_total_estoque, 1, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
+    MPI_Reduce(&local.total_perdas, &global.total_perdas, 1, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
+    MPI_Reduce(&local.eventos_ruptura, &global.eventos_ruptura, 1, MPI_LONG_LONG, MPI_SUM, 0, MPI_COMM_WORLD);
+    MPI_Reduce(&local.produtos_criticos, &global.produtos_criticos, 1, MPI_INT, MPI_SUM, 0, MPI_COMM_WORLD);
+
+    double t_fim = MPI_Wtime();
+    double tempo_local = t_fim - t_ini;
+    double tempo_max = 0.0;
+
+    MPI_Reduce(&tempo_local, &tempo_max, 1, MPI_DOUBLE, MPI_MAX, 0, MPI_COMM_WORLD);
+
+    if (rank == 0) {
+        std::cout << std::fixed << std::setprecision(4);
+        std::cout << "Versao:              OpenMPI (" << size << " processos)\n";
+        std::cout << "Valor Total Estoque: " << global.valor_total_estoque << "\n";
+        std::cout << "Total Perdas:        " << global.total_perdas << "\n";
+        std::cout << "Eventos Ruptura:     " << global.eventos_ruptura << "\n";
+        std::cout << "Produtos Criticos:   " << global.produtos_criticos << "\n";
+        std::cout << "Tempo (s):           " << tempo_max << "\n";
+    }
+
+    MPI_Finalize();
     return 0;
 }
